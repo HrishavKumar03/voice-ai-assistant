@@ -120,20 +120,32 @@
   #auth form { backdrop-filter:blur(20px); animation:rise .5s ease both }
   #auth input:focus { outline:2px solid var(--a); outline-offset:1px }
   @media (prefers-reduced-motion:reduce) { *, ::before, ::after { animation:none !important; transition:none !important } }
+  .credit { opacity:.65; text-align:center; font-size:12px; letter-spacing:.04em }
+  #switch, #forgot { font-size:14px; opacity:.85 }
+  #forgot[hidden] { display:none }
+  #toast { position:fixed; top:18px; left:50%; translate:-50% 0; z-index:9; max-width:90vw; padding:12px 22px; border-radius:99px; color:#fff; font-weight:700;
+    background:linear-gradient(135deg,var(--a),var(--b)); box-shadow:0 12px 40px var(--glow); animation:toast 4s ease both }
+  #toast[hidden] { display:none }
+  @keyframes toast { 0% { opacity:0; transform:translateY(-24px) } 10%, 85% { opacity:1; transform:none } 100% { opacity:0; transform:translateY(-12px) } }
 </style>
+<div id="toast" role="status" hidden></div>
 <div id="auth"><form id="authform">
   <h2>Voice Assistant</h2>
+  <input id="fullname" placeholder="Your name" aria-label="Your name" autocomplete="name" minlength="2" maxlength="30" hidden>
   <input id="user" type="email" placeholder="Email" aria-label="Email" autocomplete="email" required>
   <input id="pass" type="password" placeholder="Password (min 8)" aria-label="Password" autocomplete="current-password" required minlength="8">
   <input id="phone" type="tel" placeholder="Mobile number (10 digits)" aria-label="Mobile number" autocomplete="tel" pattern="(\+91)?[6-9][0-9]{9}" hidden>
   <button id="enter">Log in</button>
   <button type="button" id="switch">New here? Create account</button>
+  <button type="button" id="forgot">Forgot password?</button>
   <span id="authmsg" role="status"></span>
+  <small class="credit">Developed by FRJ</small>
 </form></div>
 <aside>
   <button id="new">+ New chat</button>
   <div id="chats"></div>
   <button id="logout">Log out</button>
+  <small class="credit">Developed by FRJ</small>
 </aside>
 <main>
   <header>
@@ -383,36 +395,51 @@ document.addEventListener('paste', e => {
   $('chips').append(chip);
 });
 
-function signedIn(name) {
+function welcome(email, display) {
+  const first = (display || email.split('@')[0]).replace(/[._\d]+/g, ' ').trim().split(/\s+/)[0];
+  const name = first ? first[0].toUpperCase() + first.slice(1) : 'there';
+  $('toast').textContent = `Welcome, ${name}! 👋 Ask me anything.`;
+  $('toast').hidden = true; void $('toast').offsetWidth; $('toast').hidden = false;
+  setTimeout(() => { $('toast').hidden = true; }, 4000);
+}
+
+function signedIn(name, fresh, display) {
   KEY = 'voice-chats:' + name;
   try { chats = JSON.parse(localStorage.getItem(KEY)) || []; } catch { chats = []; }
   $('auth').hidden = true; $('pass').value = '';
   $('logout').textContent = 'Log out (' + name + ')';
   show(null);
+  if (fresh) welcome(name, display);
 }
 function signedOut() {
   stop(); chats = []; show(null);
   $('doc').textContent = ''; $('auth').hidden = false;
 }
-let isSignup = false;
-$('switch').onclick = () => {
-  isSignup = !isSignup;
-  $('phone').hidden = !isSignup; $('phone').required = isSignup;
-  $('pass').autocomplete = isSignup ? 'new-password' : 'current-password';
-  $('enter').textContent = isSignup ? 'Create account' : 'Log in';
-  $('switch').textContent = isSignup ? 'Have an account? Log in' : 'New here? Create account';
-  $('authmsg').textContent = '';
-};
+let mode = 'login';
+function setMode(next) {
+  mode = next;
+  const login = mode === 'login';
+  $('phone').hidden = login; $('phone').required = !login;
+  $('fullname').hidden = mode !== 'signup'; $('fullname').required = mode === 'signup';
+  $('forgot').hidden = !login;
+  $('pass').autocomplete = login ? 'current-password' : 'new-password';
+  $('pass').placeholder = mode === 'reset' ? 'New password (min 8)' : 'Password (min 8)';
+  $('enter').textContent = { login:'Log in', signup:'Create account', reset:'Reset password' }[mode];
+  $('switch').textContent = { login:'New here? Create account', signup:'Have an account? Log in', reset:'Back to log in' }[mode];
+  $('authmsg').textContent = mode === 'reset' ? 'Enter your email and the mobile number you signed up with.' : '';
+}
+$('switch').onclick = () => setMode(mode === 'login' ? 'signup' : 'login');
+$('forgot').onclick = () => setMode('reset');
 $('authform').onsubmit = async e => {
   e.preventDefault();
-  const action = isSignup ? 'signup' : 'login';
+  const action = mode;
   try {
     const res = await fetch('/' + action, {
       method:'POST', headers:{ 'Content-Type':'application/json' },
-      body:JSON.stringify({ email:$('user').value, password:$('pass').value, phone:isSignup ? $('phone').value : undefined })
+      body:JSON.stringify({ email:$('user').value, password:$('pass').value, phone:mode === 'login' ? undefined : $('phone').value, name:mode === 'signup' ? $('fullname').value : undefined })
     });
     const data = await res.json();
-    if (res.ok) { $('authmsg').textContent = ''; signedIn(data.username); }
+    if (res.ok) { $('authmsg').textContent = ''; signedIn(data.username, true, data.name); }
     else $('authmsg').textContent = typeof data.detail === 'string' ? data.detail : 'Check email, password (min 8) and mobile number (10 digits).';
   } catch { $('authmsg').textContent = 'Server not reachable.'; }
 };

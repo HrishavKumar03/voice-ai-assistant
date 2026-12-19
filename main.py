@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import sqlite3
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Literal
@@ -58,14 +59,16 @@ def build_payload(chat: Chat, context: str) -> dict:
 
 DOCS: dict[str, list[tuple[int, str, Counter]]] = {}  # per user: (page, text, word counts)
 SESSIONS: dict[str, str] = {}  # token -> username, cleared on restart
+ATTEMPTS: dict[str, list[float]] = {}  # email -> recent reset attempts
 
 DB = Path(__file__).with_name("users.db")
 with sqlite3.connect(DB) as con:
     con.execute("CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, salt BLOB, hash BLOB)")
-    try:
-        con.execute("ALTER TABLE users ADD COLUMN phone TEXT")
-    except sqlite3.OperationalError:
-        pass  # column already exists
+    for column in ("phone", "display_name"):
+        try:
+            con.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+        except sqlite3.OperationalError:
+            pass  # column already exists
 
 
 class Credentials(BaseModel):
@@ -73,19 +76,40 @@ class Credentials(BaseModel):
     password: str = Field(min_length=8, max_length=100)
 
 
-class Signup(Credentials):
+class Reset(Credentials):
     phone: str = Field(pattern=r"^(\+91)?[6-9][0-9]{9}$")
+
+
+class Signup(Reset):
+    name: str = Field(min_length=2, max_length=30)
+
+
+def display_name(email: str):
+    with sqlite3.connect(DB) as con:
+        row = con.execute("SELECT display_name FROM users WHERE name = ?", (email,)).fetchone()
+    return row[0] if row else None
 
 
 def hash_password(password: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600_000)
 
 
+# Optional demo account, re-created on every start (free hosts wipe users.db)
+DEMO_EMAIL, DEMO_PASSWORD = os.getenv("DEMO_EMAIL", "").lower(), os.getenv("DEMO_PASSWORD", "")
+if DEMO_EMAIL and len(DEMO_PASSWORD) >= 8:
+    demo_salt = secrets.token_bytes(16)
+    with sqlite3.connect(DB) as con:
+        con.execute(
+            "INSERT OR IGNORE INTO users (name, salt, hash, phone) VALUES (?, ?, ?, NULL)",
+            (DEMO_EMAIL, demo_salt, hash_password(DEMO_PASSWORD, demo_salt)),
+        )
+
+
 def start_session(response: Response, name: str):
     token = secrets.token_urlsafe(32)
     SESSIONS[token] = name
     response.set_cookie("session", token, httponly=True, samesite="strict", secure=bool(os.getenv("RENDER")))
-    return {"username": name}
+    return {"username": name, "name": display_name(name)}
 
 
 def current_user(request: Request) -> str:
@@ -101,8 +125,8 @@ def signup(c: Signup, response: Response):
     try:
         with sqlite3.connect(DB) as con:
             con.execute(
-                "INSERT INTO users (name, salt, hash, phone) VALUES (?, ?, ?, ?)",
-                (c.email.lower(), salt, hash_password(c.password, salt), "+91" + c.phone[-10:]),
+                "INSERT INTO users (name, salt, hash, phone, display_name) VALUES (?, ?, ?, ?, ?)",
+                (c.email.lower(), salt, hash_password(c.password, salt), "+91" + c.phone[-10:], c.name.strip()),
             )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Email already registered")
@@ -118,6 +142,25 @@ def login(c: Credentials, response: Response):
     return start_session(response, c.email.lower())
 
 
+@app.post("/reset")
+def reset(c: Reset, response: Response):
+    """Forgot password: email + the mobile number given at signup, then a new password."""
+    email, now = c.email.lower(), time.time()
+    tries = [t for t in ATTEMPTS.get(email, []) if now - t < 900]
+    if len(tries) >= 5:
+        raise HTTPException(429, "Too many attempts. Try again in 15 minutes")
+    ATTEMPTS[email] = tries + [now]
+    with sqlite3.connect(DB) as con:
+        row = con.execute("SELECT phone FROM users WHERE name = ?", (email,)).fetchone()
+        if not row or not row[0] or not hmac.compare_digest(row[0], "+91" + c.phone[-10:]):
+            raise HTTPException(400, "Email and mobile number do not match")
+        salt = secrets.token_bytes(16)
+        con.execute("UPDATE users SET salt = ?, hash = ? WHERE name = ?", (salt, hash_password(c.password, salt), email))
+    for token in [t for t, u in SESSIONS.items() if u == email]:
+        del SESSIONS[token]
+    return start_session(response, email)
+
+
 @app.post("/logout")
 def logout(request: Request, response: Response):
     SESSIONS.pop(request.cookies.get("session", ""), None)
@@ -127,7 +170,7 @@ def logout(request: Request, response: Response):
 
 @app.get("/me")
 def me(user: str = Depends(current_user)):
-    return {"username": user}
+    return {"username": user, "name": display_name(user)}
 
 
 def words(text: str) -> list[str]:
