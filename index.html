@@ -127,6 +127,12 @@
     background:linear-gradient(135deg,var(--a),var(--b)); box-shadow:0 12px 40px var(--glow); animation:toast 4s ease both }
   #toast[hidden] { display:none }
   @keyframes toast { 0% { opacity:0; transform:translateY(-24px) } 10%, 85% { opacity:1; transform:none } 100% { opacity:0; transform:translateY(-12px) } }
+  #log p.assistant { white-space:pre-wrap }
+  .code { position:relative; margin:10px 0; border-radius:14px; overflow:hidden; background:#0f1226; border:1px solid var(--line) }
+  .code pre { margin:0; padding:14px 16px; overflow-x:auto; color:#e6e8ff; font:13px/1.55 ui-monospace,Consolas,monospace; white-space:pre }
+  .code button { position:absolute; top:6px; right:6px; font-size:12px; padding:4px 10px; color:#fff; background:#ffffff1f }
+  .code button:hover { background:#ffffff38 }
+  #auth input[hidden], #auth button[hidden] { display:none }
 </style>
 <div id="toast" role="status" hidden></div>
 <div id="auth"><form id="authform">
@@ -134,9 +140,11 @@
   <input id="fullname" placeholder="Your name" aria-label="Your name" autocomplete="name" minlength="2" maxlength="30" hidden>
   <input id="user" type="email" placeholder="Email" aria-label="Email" autocomplete="email" required>
   <input id="pass" type="password" placeholder="Password (min 8)" aria-label="Password" autocomplete="current-password" required minlength="8">
+  <input id="otp" inputmode="numeric" maxlength="6" placeholder="6-digit code" aria-label="OTP code" autocomplete="one-time-code" pattern="[0-9]{6}" hidden>
   <input id="phone" type="tel" placeholder="Mobile number (10 digits)" aria-label="Mobile number" autocomplete="tel" pattern="(\+91)?[6-9][0-9]{9}" hidden>
   <button id="enter">Log in</button>
   <button type="button" id="switch">New here? Create account</button>
+  <button type="button" id="resend" hidden>Resend code</button>
   <button type="button" id="forgot">Forgot password?</button>
   <span id="authmsg" role="status"></span>
   <small class="credit">Developed by FRJ</small>
@@ -224,9 +232,25 @@ function setState(state) {
 
 function updateHero() { $('hero').hidden = $('log').children.length > 0; }
 
+function render(el, text) {
+  el.replaceChildren();
+  text.split('```').forEach((part, i) => {
+    if (i % 2 === 0) { if (part) el.append(part); return; }
+    const code = part.replace(/^[^\n]*\n/, '').trimEnd();
+    const box = document.createElement('div'); box.className = 'code';
+    const copy = document.createElement('button'); copy.type = 'button'; copy.textContent = 'Copy';
+    copy.onclick = () => navigator.clipboard.writeText(code).then(() => {
+      copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1500);
+    });
+    const pre = document.createElement('pre'); pre.textContent = code;
+    box.append(copy, pre); el.append(box);
+  });
+}
+
 function add(role, text) {
   const p = document.createElement('p');
-  p.className = role; p.textContent = text;
+  p.className = role;
+  if (role === 'assistant') render(p, text); else p.textContent = text;
   $('log').append(p);
   updateHero();
   $('scroll').scrollTop = $('scroll').scrollHeight;
@@ -268,6 +292,15 @@ function interrupt() {
 
 async function ask(text) {
   const id = ++turn, started = performance.now();
+  let inCode = false;
+  const speakable = chunk => {
+    let out = '';
+    chunk.split('```').forEach((part, i) => {
+      if (i > 0) { inCode = !inCode; if (inCode) out += ' The code is shown on screen. '; }
+      if (!inCode) out += part;
+    });
+    return out;
+  };
   let answer = '', buffer = '', streaming = true, firstToken = 0, spoke = false, pages = '';
   busy = true; setState('thinking');
   if (!$('phones').checked) rec?.abort();
@@ -318,7 +351,7 @@ async function ask(text) {
       if (end || id !== turn) break;
       const chunk = decoder.decode(value, { stream:true });
       firstToken ||= performance.now() - started;
-      answer += chunk; buffer += chunk; bubble.textContent = answer;
+      answer += chunk; buffer += speakable(chunk); render(bubble, answer);
       $('scroll').scrollTop = $('scroll').scrollHeight;
       let match;
       while ((match = buffer.match(/^[\s\S]*?[.!?।]\s+/))) {
@@ -346,7 +379,7 @@ $('orb').onclick = () => {
 };
 $('form').onsubmit = e => {
   e.preventDefault();
-  const text = $('text').value.trim() || (pendingImage ? 'Describe this image and read out any text in it.' : '');
+  const text = $('text').value.trim() || (pendingImage ? 'Answer the question shown in this image. If it shows code, fix it and give the improved code.' : '');
   if (!text) return;
   if (busy) interrupt();
   $('text').value = '';
@@ -416,31 +449,65 @@ function signedOut() {
   $('doc').textContent = ''; $('auth').hidden = false;
 }
 let mode = 'login';
-function setMode(next) {
+const SCREENS = {
+  login:   { show:['user','pass'], button:'Log in', msg:'' },
+  signup:  { show:['fullname','user','pass','phone'], button:'Send OTP to my email', msg:'' },
+  signup2: { show:['otp'], button:'Verify and create account', msg:'We emailed you a 6-digit code. Check spam too.' },
+  forgot:  { show:['user'], button:'Send OTP', msg:'Enter your registered email.' },
+  reset2:  { show:['otp','pass'], button:'Reset password', msg:'Enter the code from your email and a new password.' }
+};
+function setMode(next, msg) {
   mode = next;
-  const login = mode === 'login';
-  $('phone').hidden = login; $('phone').required = !login;
-  $('fullname').hidden = mode !== 'signup'; $('fullname').required = mode === 'signup';
-  $('forgot').hidden = !login;
-  $('pass').autocomplete = login ? 'current-password' : 'new-password';
-  $('pass').placeholder = mode === 'reset' ? 'New password (min 8)' : 'Password (min 8)';
-  $('enter').textContent = { login:'Log in', signup:'Create account', reset:'Reset password' }[mode];
-  $('switch').textContent = { login:'New here? Create account', signup:'Have an account? Log in', reset:'Back to log in' }[mode];
-  $('authmsg').textContent = mode === 'reset' ? 'Enter your email and the mobile number you signed up with.' : '';
+  const screen = SCREENS[mode];
+  for (const id of ['fullname', 'user', 'pass', 'phone', 'otp']) {
+    $(id).hidden = !screen.show.includes(id);
+    $(id).required = screen.show.includes(id);
+  }
+  $('pass').autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+  $('pass').placeholder = mode === 'reset2' ? 'New password (min 8)' : 'Password (min 8)';
+  $('enter').textContent = screen.button;
+  $('switch').textContent = mode === 'login' ? 'New here? Create account' : 'Back to log in';
+  $('forgot').hidden = mode !== 'login';
+  $('resend').hidden = !['signup2', 'reset2'].includes(mode);
+  $('otp').value = mode.endsWith('2') ? $('otp').value : '';
+  $('authmsg').textContent = msg ?? screen.msg;
 }
 $('switch').onclick = () => setMode(mode === 'login' ? 'signup' : 'login');
-$('forgot').onclick = () => setMode('reset');
+$('forgot').onclick = () => setMode('forgot');
+
+async function post(path, body) {
+  const res = await fetch(path, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  const error = typeof data.detail === 'string' ? data.detail : 'Please check the details you entered.';
+  return { ok:res.ok, data, error };
+}
+const fields = () => ({ email:$('user').value, password:$('pass').value, phone:$('phone').value, name:$('fullname').value });
+
 $('authform').onsubmit = async e => {
   e.preventDefault();
-  const action = mode;
+  const f = fields(), otp = $('otp').value;
+  const call = {
+    login:   () => post('/login', { email:f.email, password:f.password }),
+    signup:  () => post('/signup/start', f),
+    signup2: () => post('/signup/verify', { email:f.email, otp }),
+    forgot:  () => post('/forgot', { email:f.email }),
+    reset2:  () => post('/reset', { email:f.email, otp, password:f.password })
+  }[mode];
+  $('enter').disabled = true; $('authmsg').textContent = 'Please wait…';
   try {
-    const res = await fetch('/' + action, {
-      method:'POST', headers:{ 'Content-Type':'application/json' },
-      body:JSON.stringify({ email:$('user').value, password:$('pass').value, phone:mode === 'login' ? undefined : $('phone').value, name:mode === 'signup' ? $('fullname').value : undefined })
-    });
-    const data = await res.json();
-    if (res.ok) { $('authmsg').textContent = ''; signedIn(data.username, true, data.name); }
-    else $('authmsg').textContent = typeof data.detail === 'string' ? data.detail : 'Check email, password (min 8) and mobile number (10 digits).';
+    const { ok, data, error } = await call();
+    if (!ok) $('authmsg').textContent = error;
+    else if (mode === 'signup') setMode('signup2', `We emailed a 6-digit code to ${f.email}. Check spam too.`);
+    else if (mode === 'forgot') setMode('reset2', 'If this email is registered, we sent a code. Enter it with a new password.');
+    else { $('otp').value = ''; signedIn(data.username, true, data.name); }
+  } catch { $('authmsg').textContent = 'Server not reachable.'; }
+  $('enter').disabled = false;
+};
+$('resend').onclick = async () => {
+  const f = fields();
+  try {
+    const { ok, error } = mode === 'signup2' ? await post('/signup/start', f) : await post('/forgot', { email:f.email });
+    $('authmsg').textContent = ok ? 'A new code was sent.' : error;
   } catch { $('authmsg').textContent = 'Server not reachable.'; }
 };
 $('logout').onclick = async () => { await fetch('/logout', { method:'POST' }); signedOut(); };
