@@ -290,6 +290,39 @@ function interrupt() {
   listen();
 }
 
+// ===== FEMALE VOICE: yahan se =====
+let VOICES = [];
+const loadVoices = () => { VOICES = speechSynthesis.getVoices(); };
+loadVoices();
+speechSynthesis.onvoiceschanged = loadVoices; // Chrome mein voices der se load hoti hain
+
+const FEMALE = /\b(neerja|swara|heera|kalpana|veena|lekha|ananya|kavya|meera|priya|shruti|divya|isha|aditi|pooja|rhea|sangeeta|nandini|zira|aria|jenny|samantha|hazel|susan|libby|sonia|natasha|ava|emma|michelle|nancy|sara|clara|karen|moira|tessa|fiona|victoria|allison|zoe|nicky|kate|serena|martha|stephanie|google hindi|google us english|female|woman|girl)\b|google हिन्दी/i;
+const MALE = /\b(ravi|hemant|prabhat|madhur|rishi|david|mark|guy|ryan|james|daniel|george|richard|sean|liam|connor|andrew|brian|christopher|eric|roger|steffan|william|sam|mitchell|wayne|luke|alex|fred|aaron|arthur|gordon|oliver|thomas|arjun|rehaan|aarav|kunal|rohan|karan|aman|male|man|boy)\b/i;
+
+const pickFemale = list =>
+  list.find(v => FEMALE.test(v.name) && /natural|neural|google/i.test(v.name)) ||
+  list.find(v => FEMALE.test(v.name));
+
+function pickVoice(lang) {
+  const fresh = speechSynthesis.getVoices();
+  if (fresh.length) VOICES = fresh;
+  const norm = v => v.lang.replace('_', '-').toLowerCase();
+  const target = lang.toLowerCase();
+  const prefix = target.slice(0, 2);
+  const exact = VOICES.filter(v => norm(v) === target);
+  const same = VOICES.filter(v => norm(v).startsWith(prefix));
+  return (
+    pickFemale(exact) ||
+    pickFemale(same) ||
+    exact.find(v => !MALE.test(v.name)) ||
+    same.find(v => !MALE.test(v.name)) ||
+    exact[0] ||
+    same[0] ||
+    null
+  );
+}
+// ===== FEMALE VOICE: yahan tak =====
+
 async function ask(text) {
   const id = ++turn, started = performance.now();
   let inCode = false;
@@ -322,6 +355,13 @@ async function ask(text) {
     if (!sentence.trim()) return;
     const u = new SpeechSynthesisUtterance(sentence);
     u.lang = /[\u0900-\u097F]/.test(sentence) ? 'hi-IN' : 'en-IN';
+    // ===== FEMALE VOICE: ye 5 lines =====
+    const voice = pickVoice(u.lang);
+    const isFemale = voice && FEMALE.test(voice.name);
+    if (voice) { u.voice = voice; u.lang = voice.lang; }
+    u.pitch = isFemale ? 1.05 : 1.35;
+    u.rate = 1;
+    // ====================================
     pending++;
     u.onstart = () => {
       if (id !== turn) return;
